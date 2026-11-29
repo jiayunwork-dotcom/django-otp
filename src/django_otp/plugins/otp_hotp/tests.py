@@ -11,8 +11,10 @@ from django.db import IntegrityError
 from django.test import RequestFactory
 from django.test.utils import override_settings
 from django.urls import reverse
+from django.utils import timezone
 
 from django_otp.forms import OTPAuthenticationForm
+from django_otp.oath import hotp
 from django_otp.test_utils import TestCase, ThrottlingTestMixin, TimestampTestMixin
 
 from .admin import HOTPDeviceAdmin
@@ -408,3 +410,119 @@ class TimetstampTestCase(HOTPDeviceMixin, TimestampTestMixin, TestCase):
 
     def invalid_token(self):
         return -1
+
+
+@override_settings(
+    OTP_HOTP_THROTTLE_FACTOR=0,
+)
+class ResyncTestCase(HOTPDeviceMixin, TestCase):
+    """
+    Explicit counter recovery from a run of consecutive tokens.
+    """
+
+    def test_resync(self):
+        ok = self.device.resync(self.tokens[0:2])
+
+        self.assertTrue(ok)
+        self.device.refresh_from_db()
+        self.assertEqual(self.device.counter, 2)
+
+    def test_resync_after_counter_reset(self):
+        """
+        A prover that has generated several tokens can re-synchronize a device
+        whose counter is behind.
+        """
+        ok = self.device.resync(self.tokens)
+
+        self.assertTrue(ok)
+        self.device.refresh_from_db()
+        self.assertEqual(self.device.counter, 3)
+
+    def test_resync_resets_throttling(self):
+        self.device.throttling_failure_count = 5
+        self.device.throttling_failure_timestamp = timezone.now()
+        self.device.save()
+
+        self.assertTrue(self.device.resync(self.tokens[0:2]))
+
+        self.device.refresh_from_db()
+        self.assertEqual(self.device.throttling_failure_count, 0)
+        self.assertIsNone(self.device.throttling_failure_timestamp)
+        self.assertIsNotNone(self.device.last_used_at)
+
+    def test_resync_failure_leaves_counter_and_counts_failure(self):
+        ok = self.device.resync([123, 456])
+
+        self.assertFalse(ok)
+        self.device.refresh_from_db()
+        self.assertEqual(self.device.counter, 0)
+        self.assertEqual(self.device.throttling_failure_count, 1)
+        self.assertIsNone(self.device.last_used_at)
+
+    def test_resync_rejects_consumed_tokens(self):
+        self.assertTrue(self.device.resync(self.tokens[0:2]))
+        self.assertFalse(self.device.resync(self.tokens[0:2]))
+
+        # The consumed token must also be rejected by normal verification.
+        self.assertFalse(self.device.verify_token(self.tokens[0]))
+
+    def test_resync_commit_false(self):
+        ok = self.device.resync(self.tokens, commit=False)
+
+        self.assertTrue(ok)
+        self.assertEqual(self.device.counter, 3)
+
+        self.device.refresh_from_db()
+        self.assertEqual(self.device.counter, 0)
+
+    def test_resync_failure_commit_false(self):
+        ok = self.device.resync([123, 456], commit=False)
+
+        self.assertFalse(ok)
+        self.assertEqual(self.device.counter, 0)
+        self.assertEqual(self.device.throttling_failure_count, 1)
+
+        self.device.refresh_from_db()
+        self.assertEqual(self.device.throttling_failure_count, 0)
+
+    def test_resync_min_tokens(self):
+        with self.assertRaises(ValueError):
+            self.device.resync(self.tokens[0:1])
+
+        self.assertTrue(self.device.resync(self.tokens[0:1], min_tokens=1))
+
+    def test_resync_window(self):
+        tokens = [hotp(self.device.bin_key, c) for c in range(10, 13)]
+
+        # The run starts at counter 10, so 10 candidates can't include it.
+        self.assertFalse(self.device.resync(tokens, window=10))
+        self.assertTrue(self.device.resync(tokens, window=11))
+
+    def test_resync_does_not_search_behind_counter(self):
+        self.device.counter = 4
+        self.device.save()
+
+        # The run starts at 0, behind the current counter.
+        self.assertFalse(self.device.resync(self.tokens))
+        self.device.refresh_from_db()
+        self.assertEqual(self.device.counter, 4)
+
+    def test_resync_invalid_token(self):
+        with self.assertRaises(ValueError):
+            self.device.resync([self.tokens[0], 'not-a-token'])
+
+    def test_resync_invalid_arguments(self):
+        with self.assertRaises(ValueError):
+            self.device.resync(self.tokens, window=-1)
+
+        with self.assertRaises(ValueError):
+            self.device.resync(self.tokens, min_tokens=0)
+
+    def test_resync_stale_instance(self):
+        other = HOTPDevice.objects.get(pk=self.device.pk)
+
+        self.assertTrue(self.device.resync(self.tokens))
+        self.assertFalse(other.resync(self.tokens))
+
+        self.device.refresh_from_db()
+        self.assertEqual(self.device.counter, 3)

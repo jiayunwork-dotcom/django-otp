@@ -5,9 +5,11 @@ from urllib.parse import quote, urlencode
 
 from django.conf import settings
 from django.db import models
+from django.db.models import F
+from django.utils import timezone
 
 from django_otp.models import Device, ThrottlingMixin, TimestampMixin
-from django_otp.oath import TOTP
+from django_otp.oath import TOTP, _validate_resync_args
 from django_otp.util import hex_validator, random_hex
 
 
@@ -139,6 +141,95 @@ class TOTPDevice(TimestampMixin, ThrottlingMixin, Device):
 
     def get_throttle_factor(self):
         return getattr(settings, 'OTP_TOTP_THROTTLE_FACTOR', 1)
+
+    def resync(self, tokens, *, min_tokens=3, window=100, commit=True):
+        """
+        Recover the device's clock drift from a run of consecutive tokens.
+
+        This is the explicit recovery path for a prover whose clock has drifted
+        beyond :attr:`tolerance`. The user reports several tokens in the order
+        they were generated (oldest first); we look for the unique drift within
+        ``drift ± window`` steps that puts the whole run on consecutive time
+        steps ending at the current one.
+
+        :param tokens: An iterable of tokens, oldest first, in the same format
+            accepted by :meth:`verify_token`.
+        :param int min_tokens: The minimum number of tokens required.
+        :param int window: The number of steps on either side of the current
+            drift to search.
+        :param bool commit: Pass ``False`` to update this instance in memory
+            without saving it.
+
+        :rtype: bool
+
+        On success, :attr:`drift` and :attr:`last_t` are updated (even if
+        :setting:`OTP_TOTP_SYNC` is ``False``), throttling is reset and
+        :attr:`last_used_at` is updated. On failure, none of those change and
+        the failure is counted against throttling, as with a failed
+        :meth:`verify_token`. With ``commit=False`` the failure is only
+        recorded on this instance and nothing is written to the database.
+
+        The run must end after :attr:`last_t`; tokens that have already been
+        used cannot be replayed through this method.
+
+        If two callers race to resync the same device, the first to commit
+        wins and the second is treated as a failed attempt.
+
+        :raises ValueError: If a parameter or token is invalid, or if more than
+            one drift value would explain the tokens.
+
+        """
+        tokens = _validate_resync_args(tokens, min_tokens, window)
+
+        totp = TOTP(self.bin_key, self.step, self.t0, self.digits, self.drift)
+        totp.time = time.time()
+
+        last_t = totp.resync(tokens, min_tokens=min_tokens, window=window)
+
+        if (last_t is None) or (last_t <= self.last_t):
+            # No match, or the run has already been consumed.
+            self._resync_failed(commit=commit)
+            return False
+
+        drift = totp.drift
+        last_used_at = timezone.now()
+
+        if commit:
+            updated = (
+                type(self)
+                .objects.filter(pk=self.pk, last_t=self.last_t)
+                .update(
+                    drift=drift,
+                    last_t=last_t,
+                    throttling_failure_timestamp=None,
+                    throttling_failure_count=0,
+                    last_used_at=last_used_at,
+                )
+            )
+            if not updated:
+                # Another resync (or verification) got there first.
+                self._resync_failed(commit=True)
+                return False
+
+        self.drift = drift
+        self.last_t = last_t
+        self.throttling_failure_timestamp = None
+        self.throttling_failure_count = 0
+        self.last_used_at = last_used_at
+
+        return True
+
+    def _resync_failed(self, commit):
+        if commit:
+            failure_timestamp = timezone.now()
+            type(self).objects.filter(pk=self.pk).update(
+                throttling_failure_timestamp=failure_timestamp,
+                throttling_failure_count=F('throttling_failure_count') + 1,
+            )
+            self.throttling_failure_timestamp = failure_timestamp
+            self.throttling_failure_count += 1
+        else:
+            self.throttle_increment(commit=False)
 
     @property
     def config_url(self):

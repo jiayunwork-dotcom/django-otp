@@ -245,6 +245,17 @@ policy. For a better user experience, before calling
 disabled by calling the :meth:`~django_otp.models.Device.verify_is_allowed`
 method.
 
+If a prover has generated more tokens than :attr:`~django_otp.plugins.otp_hotp.models.HOTPDevice.tolerance` allows for, or its counter has been
+reset, the device and the prover can get permanently out of sync. In that
+case, ask the user for several consecutive tokens in the order they were
+generated (oldest first) and call
+:meth:`~django_otp.plugins.otp_hotp.models.HOTPDevice.resync`. It searches the
+next ``window`` counters for the unique starting point that explains the whole
+run, advances :attr:`~django_otp.plugins.otp_hotp.models.HOTPDevice.counter`
+past the last token, and resets throttling. Tokens that have already been
+consumed are never accepted again, and ambiguous runs raise
+:exc:`ValueError` rather than guessing.
+
 .. module:: django_otp.plugins.otp_hotp
 
 .. automodule:: django_otp.plugins.otp_hotp.models
@@ -297,6 +308,18 @@ policy. For a better user experience, before calling
 :meth:`~django_otp.models.Device.verify_token` check whether verification is
 disabled by calling the :meth:`~django_otp.models.Device.verify_is_allowed`
 method.
+
+If the prover's clock has drifted too far for normal tolerance to recover, ask
+the user for several consecutive tokens in the order they were generated
+(oldest first) and call
+:meth:`~django_otp.plugins.otp_totp.models.TOTPDevice.resync`. It searches
+``drift ± window`` steps for the unique offset that puts the whole run on
+consecutive time steps, records it as the new
+:attr:`~django_otp.plugins.otp_totp.models.TOTPDevice.drift`, advances
+:attr:`~django_otp.plugins.otp_totp.models.TOTPDevice.last_t`, and resets
+throttling. The drift update happens even when :setting:`OTP_TOTP_SYNC` is
+``False``. Tokens that have already been consumed are never accepted again,
+and ambiguous runs raise :exc:`ValueError` rather than guessing.
 
 .. module:: django_otp.plugins.otp_totp
 

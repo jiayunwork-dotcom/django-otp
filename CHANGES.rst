@@ -1,3 +1,13 @@
+Unreleased - Explicit device resynchronization
+----------------------------------------------
+
+- Add ``TOTP.resync()`` and ``resync()`` methods to ``TOTPDevice`` and
+  ``HOTPDevice`` for recovering a device whose clock has drifted or whose
+  counter was reset, using a run of consecutive tokens reported by the user.
+  Consumed tokens cannot be replayed, and ambiguous runs are rejected.
+  ``verify_token()``, tolerance and ``OTP_TOTP_SYNC`` are unchanged.
+
+
 v1.7.5 - October 16, 2026 - Revoke sessions for unconfirmed devices
 --------------------------------------------------------------------------------
 

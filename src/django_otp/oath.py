@@ -4,6 +4,48 @@ from struct import pack
 from time import time
 
 
+def _validate_resync_args(tokens, min_tokens, window):
+    """
+    Validate and normalize the arguments shared by the ``resync`` methods.
+
+    Tokens are accepted in the same format as :meth:`TOTP.verify`: anything
+    that :func:`int` can convert. Returns the tokens as a list of ints.
+
+    :raises ValueError: If any argument or token is invalid.
+    """
+    if not isinstance(min_tokens, int) or isinstance(min_tokens, bool):
+        raise ValueError("min_tokens must be an integer")
+    if min_tokens < 1:
+        raise ValueError("min_tokens must be at least 1")
+
+    if not isinstance(window, int) or isinstance(window, bool):
+        raise ValueError("window must be an integer")
+    if window < 0:
+        raise ValueError("window must not be negative")
+
+    if isinstance(tokens, (str, bytes)):
+        raise ValueError("tokens must be a sequence of tokens, not a single token")
+
+    try:
+        tokens = list(tokens)
+    except TypeError:
+        raise ValueError("tokens must be an iterable of tokens") from None
+
+    if len(tokens) < min_tokens:
+        raise ValueError(
+            "at least {0} tokens are required; got {1}".format(min_tokens, len(tokens))
+        )
+
+    result = []
+    for token in tokens:
+        try:
+            result.append(int(token))
+        except (TypeError, ValueError):
+            raise ValueError("invalid token: {0!r}".format(token)) from None
+
+    return result
+
+
 def hotp(key, counter, digits=6):
     """
     Implementation of the HOTP algorithm from `RFC 4226
@@ -199,3 +241,69 @@ class TOTP:
             self.drift = drift_orig
 
         return verified
+
+    def resync(self, tokens, *, min_tokens=3, window=100):
+        """
+        Recover the clock offset from a run of consecutive tokens.
+
+        This is a more robust alternative to widening :meth:`verify`'s
+        tolerance: the caller collects several tokens in the order they were
+        generated (oldest first) and we look for the one drift value within
+        ``drift ± window`` steps for which the whole run falls on consecutive
+        time steps, ending at the current time.
+
+        :param tokens: An iterable of tokens, oldest first, in the same format
+            accepted by :meth:`verify` (anything :func:`int` accepts).
+        :param int min_tokens: The minimum number of tokens required.
+        :param int window: The number of steps on either side of the current
+            drift to search.
+
+        :returns: The time step of the last (newest) token on success, or
+            ``None`` if no offset matched.
+        :rtype: int or ``None``
+
+        On success, ``self.drift`` is updated to the matched offset. On
+        failure, ``self.drift`` is left unchanged.
+
+        :raises ValueError: If a parameter or a token is invalid, or if more
+            than one offset would explain the tokens (in which case there is
+            no safe way to choose between them).
+
+        A run of tokens is only accepted if it is unique; if two different
+        clock offsets produce the same run, the tokens carry no unambiguous
+        information about the clock and a :exc:`ValueError` is raised.
+
+        """
+        tokens = _validate_resync_args(tokens, min_tokens, window)
+
+        drift_orig = self.drift
+        base_t = (int(self.time) - self.t0) // self.step
+        count = len(tokens)
+
+        matches = []
+        # Candidate drifts in [drift - window, drift + window]. The newest
+        # token is assumed to have been generated at the current time step
+        # under the candidate drift, so it fixes the whole run.
+        for offset in range(-window, window + 1):
+            candidate_drift = drift_orig + offset
+            last_t = base_t + candidate_drift
+            first_t = last_t - count + 1
+            if first_t < 0:
+                # HOTP counters are unsigned.
+                continue
+            if all(
+                hotp(self.key, first_t + i, digits=self.digits) == tokens[i]
+                for i in range(count)
+            ):
+                matches.append(candidate_drift)
+
+        if not matches:
+            return None
+
+        if len(matches) > 1:
+            raise ValueError(
+                "tokens are ambiguous: {0} clock offsets match".format(len(matches))
+            )
+
+        self.drift = matches[0]
+        return base_t + self.drift

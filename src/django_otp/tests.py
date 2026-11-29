@@ -450,6 +450,96 @@ class OTPMiddlewareAsyncTestCase(TestCase):
         pickle.dumps(user)
 
 
+class TOTPResyncTestCase(TestCase):
+    """
+    Unit tests for :meth:`django_otp.oath.TOTP.resync`.
+    """
+
+    key = b'12345678901234567890'
+
+    def make_totp(self, drift=0, digits=6, t=0):
+        totp = oath.TOTP(self.key, step=30, t0=0, digits=digits, drift=drift)
+        totp.time = t
+        return totp
+
+    def tokens(self, first, last, digits=6):
+        return [oath.hotp(self.key, c, digits=digits) for c in range(first, last + 1)]
+
+    def test_success(self):
+        totp = self.make_totp(t=300)
+
+        last_t = totp.resync(self.tokens(8, 10))
+
+        self.assertEqual(last_t, 10)
+        self.assertEqual(totp.drift, 0)
+
+    def test_updates_drift(self):
+        totp = self.make_totp(drift=2, t=300)
+
+        # Tokens are at steps 11..13 while our clock says 10.
+        last_t = totp.resync(self.tokens(11, 13))
+
+        self.assertEqual(last_t, 13)
+        self.assertEqual(totp.drift, 3)
+
+    def test_failure_restores_drift(self):
+        totp = self.make_totp(drift=4, t=300)
+
+        self.assertIsNone(totp.resync([1, 2, 3]))
+        self.assertEqual(totp.drift, 4)
+
+    def test_window(self):
+        totp = self.make_totp(t=300)
+
+        # The run ends at step 15, five steps ahead of our clock.
+        self.assertIsNone(totp.resync(self.tokens(13, 15), window=4))
+        self.assertEqual(totp.resync(self.tokens(13, 15), window=5), 15)
+
+    def test_min_tokens(self):
+        totp = self.make_totp(t=300)
+
+        with self.assertRaises(ValueError):
+            totp.resync(self.tokens(8, 9))
+
+        self.assertEqual(totp.resync(self.tokens(8, 9), min_tokens=2), 9)
+
+    def test_ambiguous(self):
+        # With one digit, [8, 0, 8] appears at both steps 105 and 107.
+        totp = self.make_totp(digits=1, t=107 * 30)
+
+        with self.assertRaises(ValueError):
+            totp.resync([8, 0, 8], window=2)
+
+        self.assertEqual(totp.drift, 0)
+
+    def test_invalid_tokens(self):
+        totp = self.make_totp(t=300)
+
+        for tokens in (
+            [],
+            [1, 2],
+            'not-a-sequence',
+            [self.tokens(8, 9)[0], 'nope', 'nope'],
+        ):
+            with self.subTest(tokens=tokens), self.assertRaises(ValueError):
+                totp.resync(tokens)
+
+    def test_invalid_arguments(self):
+        totp = self.make_totp(t=300)
+        tokens = self.tokens(8, 10)
+
+        for kwargs in ({'min_tokens': 0}, {'window': -1}, {'window': None}):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                totp.resync(tokens, **kwargs)
+
+    def test_accepts_numeric_strings(self):
+        # Token format follows TOTP.verify(): anything int() accepts.
+        totp = self.make_totp(t=300)
+        tokens = [str(token) for token in self.tokens(8, 10)]
+
+        self.assertEqual(totp.resync(tokens), 10)
+
+
 class LoginViewTestCase(TestCase):
     def setUp(self):
         try:

@@ -1,6 +1,8 @@
 from time import time
 from urllib.parse import parse_qs, urlsplit
 
+from freezegun import freeze_time
+
 from django.contrib.admin.sites import AdminSite
 from django.contrib.auth.models import Permission
 from django.contrib.contenttypes.models import ContentType
@@ -9,6 +11,7 @@ from django.db import IntegrityError
 from django.test import RequestFactory
 from django.test.utils import override_settings
 from django.urls import reverse
+from django.utils import timezone
 
 from django_otp.test_utils import TestCase, ThrottlingTestMixin, TimestampTestMixin
 
@@ -364,3 +367,145 @@ class TimetstampTestCase(TOTPDeviceMixin, TimestampTestMixin, TestCase):
 
     def invalid_token(self):
         return -1
+
+
+@override_settings(
+    OTP_TOTP_SYNC=False,
+    OTP_TOTP_THROTTLE_FACTOR=0,
+)
+class ResyncTestCase(TOTPDeviceMixin, TestCase):
+    """
+    Explicit drift recovery from a run of consecutive tokens.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.frozen_time = freeze_time()
+        self.frozen_time.start()
+        # Pin the device to time step 3 so the tokens line up predictably.
+        self.device.t0 = int(time()) - (30 * 3)
+        self.device.drift = 0
+        self.device.last_t = -1
+        self.device.save()
+
+    def tearDown(self):
+        self.frozen_time.stop()
+        super().tearDown()
+
+    def test_resync(self):
+        ok = self.device.resync(self.tokens[1:4])
+
+        self.assertTrue(ok)
+        self.device.refresh_from_db()
+        self.assertEqual(self.device.drift, 0)
+        self.assertEqual(self.device.last_t, 3)
+
+    def test_resync_updates_drift_even_without_sync(self):
+        # The newest token is at step 6, three steps ahead of our clock.
+        ok = self.device.resync(self.tokens[4:7])
+
+        self.assertTrue(ok)
+        self.device.refresh_from_db()
+        self.assertEqual(self.device.drift, 3)
+        self.assertEqual(self.device.last_t, 6)
+
+    def test_resync_resets_throttling(self):
+        self.device.throttling_failure_count = 5
+        self.device.throttling_failure_timestamp = timezone.now()
+        self.device.save()
+
+        self.assertTrue(self.device.resync(self.tokens[1:4]))
+
+        self.device.refresh_from_db()
+        self.assertEqual(self.device.throttling_failure_count, 0)
+        self.assertIsNone(self.device.throttling_failure_timestamp)
+        self.assertIsNotNone(self.device.last_used_at)
+
+    def test_resync_failure_leaves_state_and_counts_failure(self):
+        self.device.drift = 2
+        self.device.last_t = 5
+        self.device.save()
+
+        ok = self.device.resync([123, 456, 789])
+
+        self.assertFalse(ok)
+        self.device.refresh_from_db()
+        self.assertEqual(self.device.drift, 2)
+        self.assertEqual(self.device.last_t, 5)
+        self.assertEqual(self.device.throttling_failure_count, 1)
+        self.assertIsNone(self.device.last_used_at)
+
+    def test_resync_rejects_consumed_tokens(self):
+        self.device.last_t = 5
+        self.device.save()
+
+        # These end at step 5, which has already been used.
+        self.assertFalse(self.device.resync(self.tokens[3:6]))
+        self.device.refresh_from_db()
+        self.assertEqual(self.device.last_t, 5)
+
+    def test_resync_cannot_be_replayed(self):
+        self.assertTrue(self.device.resync(self.tokens[1:4]))
+        self.assertFalse(self.device.resync(self.tokens[1:4]))
+
+        # The consumed token must also be rejected by normal verification.
+        self.assertFalse(self.device.verify_token(self.tokens[3]))
+
+    def test_resync_commit_false(self):
+        ok = self.device.resync(self.tokens[1:4], commit=False)
+
+        self.assertTrue(ok)
+        self.assertEqual(self.device.drift, 0)
+        self.assertEqual(self.device.last_t, 3)
+
+        self.device.refresh_from_db()
+        self.assertEqual(self.device.last_t, -1)
+
+    def test_resync_failure_commit_false(self):
+        self.device.drift = 2
+        self.device.last_t = 5
+        self.device.save()
+
+        ok = self.device.resync([123, 456, 789], commit=False)
+
+        self.assertFalse(ok)
+        self.assertEqual(self.device.drift, 2)
+        self.assertEqual(self.device.last_t, 5)
+        self.assertEqual(self.device.throttling_failure_count, 1)
+
+        self.device.refresh_from_db()
+        self.assertEqual(self.device.throttling_failure_count, 0)
+
+    def test_resync_min_tokens(self):
+        with self.assertRaises(ValueError):
+            self.device.resync(self.tokens[1:3])
+
+        self.assertTrue(self.device.resync(self.tokens[1:3], min_tokens=2))
+
+    def test_resync_window(self):
+        # Recovering drift 3 requires a window of at least 3.
+        self.assertFalse(self.device.resync(self.tokens[4:7], window=2))
+        self.assertTrue(self.device.resync(self.tokens[4:7], window=3))
+
+    def test_resync_invalid_token(self):
+        with self.assertRaises(ValueError):
+            self.device.resync([self.tokens[1], self.tokens[2], 'not-a-token'])
+
+    def test_resync_invalid_arguments(self):
+        with self.assertRaises(ValueError):
+            self.device.resync(self.tokens[1:4], window=-1)
+
+        with self.assertRaises(ValueError):
+            self.device.resync(self.tokens[1:4], min_tokens=0)
+
+    def test_resync_stale_instance(self):
+        """
+        Two instances racing to resync the same device: only one may win.
+        """
+        other = TOTPDevice.objects.get(pk=self.device.pk)
+
+        self.assertTrue(self.device.resync(self.tokens[1:4]))
+        self.assertFalse(other.resync(self.tokens[1:4]))
+
+        self.device.refresh_from_db()
+        self.assertEqual(self.device.last_t, 3)

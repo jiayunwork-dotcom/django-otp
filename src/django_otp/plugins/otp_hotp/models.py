@@ -4,9 +4,11 @@ from urllib.parse import quote, urlencode
 
 from django.conf import settings
 from django.db import models
+from django.db.models import F
+from django.utils import timezone
 
 from django_otp.models import Device, ThrottlingMixin, TimestampMixin
-from django_otp.oath import hotp
+from django_otp.oath import _validate_resync_args, hotp
 from django_otp.util import hex_validator, random_hex
 
 
@@ -103,6 +105,103 @@ class HOTPDevice(TimestampMixin, ThrottlingMixin, Device):
 
     def get_throttle_factor(self):
         return getattr(settings, 'OTP_HOTP_THROTTLE_FACTOR', 1)
+
+    def resync(self, tokens, *, min_tokens=2, window=100, commit=True):
+        """
+        Recover the device's counter from a run of consecutive tokens.
+
+        This is the explicit recovery path for a prover whose counter has been
+        reset: the user reports several tokens in the order they were generated
+        (oldest first) and we look for the unique starting counter among the
+        next ``window`` counters at or after the current :attr:`counter` for
+        which the whole run is consecutive.
+
+        :param tokens: An iterable of tokens, oldest first, in the same format
+            accepted by :meth:`verify_token`.
+        :param int min_tokens: The minimum number of tokens required.
+        :param int window: The number of candidate starting counters to search,
+            beginning with the current :attr:`counter`.
+        :param bool commit: Pass ``False`` to update this instance in memory
+            without saving it.
+
+        :rtype: bool
+
+        On success, :attr:`counter` is set to one past the last used token,
+        throttling is reset and :attr:`last_used_at` is updated. On failure,
+        :attr:`counter` is unchanged and the failure is counted against
+        throttling, as with a failed :meth:`verify_token`. With ``commit=False``
+        the failure is only recorded on this instance and nothing is written to
+        the database.
+
+        Tokens are only searched for at or after the current :attr:`counter`,
+        so tokens that have already been consumed cannot be replayed through
+        this method.
+
+        If two callers race to resync the same device, the first to commit
+        wins and the second is treated as a failed attempt.
+
+        :raises ValueError: If a parameter or token is invalid, or if more than
+            one starting counter would explain the tokens.
+
+        """
+        tokens = _validate_resync_args(tokens, min_tokens, window)
+
+        key = self.bin_key
+        count = len(tokens)
+
+        matches = []
+        for start in range(self.counter, self.counter + window):
+            if all(
+                hotp(key, start + i, self.digits) == tokens[i] for i in range(count)
+            ):
+                matches.append(start)
+
+        if not matches:
+            self._resync_failed(commit=commit)
+            return False
+
+        if len(matches) > 1:
+            raise ValueError(
+                "tokens are ambiguous: {0} starting counters match".format(len(matches))
+            )
+
+        new_counter = matches[0] + count
+        last_used_at = timezone.now()
+
+        if commit:
+            updated = (
+                type(self)
+                .objects.filter(pk=self.pk, counter=self.counter)
+                .update(
+                    counter=new_counter,
+                    throttling_failure_timestamp=None,
+                    throttling_failure_count=0,
+                    last_used_at=last_used_at,
+                )
+            )
+            if not updated:
+                # Another resync (or verification) got there first.
+                self._resync_failed(commit=True)
+                return False
+
+        self.counter = new_counter
+        self.throttling_failure_timestamp = None
+        self.throttling_failure_count = 0
+        self.last_used_at = last_used_at
+
+        return True
+
+    def _resync_failed(self, commit):
+        if commit:
+            failure_timestamp = timezone.now()
+            type(self).objects.filter(pk=self.pk).update(
+                throttling_failure_timestamp=failure_timestamp,
+                throttling_failure_count=F('throttling_failure_count') + 1,
+            )
+            self.throttling_failure_timestamp = failure_timestamp
+            self.throttling_failure_count += 1
+        else:
+            self.throttle_increment(commit=False)
 
     @property
     def config_url(self):

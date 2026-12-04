@@ -1,3 +1,5 @@
+import json
+
 from django import forms
 from django.contrib.auth.forms import AuthenticationForm
 from django.db import transaction
@@ -6,7 +8,7 @@ from django.dispatch import Signal
 from django.utils.translation import gettext_lazy as _
 from django.utils.translation import ngettext_lazy
 
-from . import devices_for_user
+from . import devices_for_user, verify_token_bundle
 from .models import Device, VerifyNotAllowed
 
 otp_verification_failed = Signal()
@@ -67,6 +69,9 @@ class OTPAuthenticationFormMixin:
         'challenge_message': _('OTP Challenge: {0}'),
         'invalid_token': _(
             'Invalid token. Please make sure you have entered it correctly.'
+        ),
+        'invalid_bundle': _(
+            'Invalid OTP tokens. Please make sure you have entered them correctly.'
         ),
         'n_failed_attempts': ngettext_lazy(
             "Verification temporarily disabled because of %(failure_count)d failed attempt, please try again soon.",
@@ -320,6 +325,15 @@ class OTPTokenForm(OTPAuthenticationFormMixin, forms.Form):
     :class:`~django_otp.forms.OTPAuthenticationForm` for details on writing a
     compatible template (leaving out the username and password, of course).
 
+    Pass ``min_devices`` to require a bundle of tokens from several distinct
+    devices instead of a single token. In that mode the form expects an
+    ``otp_tokens`` field containing a JSON-encoded list of
+    ``[persistent_id, token]`` pairs and verifies them all together with
+    :func:`~django_otp.verify_token_bundle`. On success the verified device
+    ids are placed in ``cleaned_data['otp_verified_devices']``; any problem
+    with the input or verification is reported on the ``otp_tokens`` field.
+    Without ``min_devices``, the form behaves exactly as before.
+
     Error messages can be customized in subclasses; see
     :class:`OTPAuthenticationFormMixin`.
 
@@ -336,19 +350,101 @@ class OTPTokenForm(OTPAuthenticationFormMixin, forms.Form):
         required=False, widget=forms.TextInput(attrs={'autocomplete': 'off'})
     )
     otp_challenge = forms.CharField(required=False)
+    otp_tokens = forms.CharField(required=False, widget=forms.HiddenInput)
 
-    def __init__(self, user, request=None, *args, **kwargs):
+    def __init__(self, user, request=None, *args, min_devices=None, **kwargs):
         super().__init__(*args, **kwargs)
 
         self.user = user
+        self.min_devices = min_devices
         self.fields['otp_device'].choices = self.device_choices(user)
+
+        if min_devices is None:
+            # Single-token mode never looks at this field.
+            del self.fields['otp_tokens']
+        else:
+            # Bundle mode doesn't use the single-device fields.
+            del self.fields['otp_device']
+            del self.fields['otp_token']
+            del self.fields['otp_challenge']
 
     def clean(self):
         super().clean()
 
-        self.clean_otp(self.user)
+        if self.min_devices is not None:
+            self.clean_otp_token_bundle()
+        else:
+            self.clean_otp(self.user)
 
         return self.cleaned_data
+
+    def clean_otp_token_bundle(self):
+        """
+        Verify the whole ``otp_tokens`` bundle under the bundle rules.
+
+        Malformed input and failed verification are both reported on the
+        ``otp_tokens`` field rather than raised from the view layer.
+        """
+        raw_credentials = self.cleaned_data.get('otp_tokens')
+
+        try:
+            credentials = self._parse_otp_tokens(raw_credentials)
+            verified_devices = verify_token_bundle(
+                self.user, credentials, min_devices=self.min_devices
+            )
+        except ValueError:
+            self.add_error(
+                'otp_tokens',
+                forms.ValidationError(
+                    self.otp_error_messages['invalid_bundle'],
+                    code='invalid_bundle',
+                ),
+            )
+            return
+
+        if verified_devices is None:
+            otp_verification_failed.send(
+                sender=self.__class__,
+                user=self.user,
+            )
+            self.add_error(
+                'otp_tokens',
+                forms.ValidationError(
+                    self.otp_error_messages['invalid_token'],
+                    code='invalid_token',
+                ),
+            )
+            return
+
+        self.cleaned_data['otp_verified_devices'] = verified_devices
+
+    @staticmethod
+    def _parse_otp_tokens(raw_credentials):
+        """
+        Decode the JSON ``otp_tokens`` payload into a list of credential
+        pairs. Structural validation is left to
+        :func:`~django_otp.verify_token_bundle`, which raises ``ValueError``
+        for anything malformed.
+        """
+        if raw_credentials in (None, ''):
+            raise ValueError("otp_tokens is required")
+
+        try:
+            credentials = json.loads(raw_credentials)
+        except (TypeError, ValueError):
+            raise ValueError("otp_tokens must be valid JSON") from None
+
+        # json.loads accepts tuples-as-lists and scalars; normalize anything
+        # iterable so the bundle validator can give the authoritative error.
+        if not isinstance(credentials, list):
+            raise ValueError("otp_tokens must be a list of credential pairs")
+
+        try:
+            return [list(pair) for pair in credentials]
+        except TypeError:
+            raise ValueError(
+                "otp_tokens must be a list of [persistent_id, token] pairs"
+            ) from None
 
     def get_user(self):
         return self.user

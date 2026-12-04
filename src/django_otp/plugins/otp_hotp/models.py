@@ -103,6 +103,47 @@ class HOTPDevice(TimestampMixin, ThrottlingMixin, Device):
 
         return verified
 
+    def verify_bundle_token(self, token, now):
+        """
+        A side-effect-free variant of :meth:`verify_token` used by
+        :func:`~django_otp.verify_token_bundle`.
+
+        This applies the same throttle check and counter search as
+        :meth:`verify_token`, but stages the new counter on this instance
+        without writing; :meth:`commit_bundle_verification` persists it only
+        if every device in the group verifies.
+
+        :returns: ``(verified, allowed)``: whether ``token`` matched and
+            whether verification was permitted at all.
+        :rtype: (bool, bool)
+        """
+        verify_allowed, _ = self.verify_is_allowed(now=now)
+        if not verify_allowed:
+            return False, False
+
+        try:
+            token = int(token)
+        except Exception:
+            return False, True
+
+        key = self.bin_key
+        for counter in range(self.counter, self.counter + self.tolerance + 1):
+            if hotp(key, counter, self.digits) == token:
+                self.counter = counter + 1
+                return True, True
+
+        return False, True
+
+    def commit_bundle_verification(self, now):
+        """
+        Persist the counter advanced by a successful
+        :meth:`verify_bundle_token`, clear throttling and record the
+        last-used time.
+        """
+        self.throttle_reset(commit=False, now=now)
+        self.set_last_used_timestamp(commit=False, now=now)
+        self.save()
+
     def get_throttle_factor(self):
         return getattr(settings, 'OTP_HOTP_THROTTLE_FACTOR', 1)
 

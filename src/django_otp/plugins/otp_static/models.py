@@ -44,6 +44,46 @@ class StaticDevice(TimestampMixin, ThrottlingMixin, Device):
 
         return match is not None
 
+    def verify_bundle_token(self, token, now):
+        """
+        A side-effect-free variant of :meth:`verify_token` used by
+        :func:`~django_otp.verify_token_bundle`.
+
+        This performs the same checks against the current database state,
+        including the throttle policy, but stages every change on this
+        instance instead of writing anything. The matched
+        :class:`StaticToken` is locked for the duration of the surrounding
+        transaction and only removed by :meth:`commit_bundle_verification`,
+        so a failed group leaves every device and token untouched.
+
+        :returns: ``(verified, allowed)``: whether ``token`` matched and
+            whether verification was permitted at all.
+        :rtype: (bool, bool)
+        """
+        verify_allowed, _ = self.verify_is_allowed(now=now)
+        if not verify_allowed:
+            return False, False
+
+        # The row lock is held until the enclosing transaction ends, which
+        # prevents two concurrent verifications from consuming the same token.
+        match = self.token_set.select_for_update().filter(token=token).first()
+        if match is None:
+            return False, True
+
+        self._bundle_static_token = match
+        return True, True
+
+    def commit_bundle_verification(self, now):
+        """
+        Apply the effects staged by a successful
+        :meth:`verify_bundle_token`: consume the matched static token, clear
+        throttling and record the last-used time.
+        """
+        self._bundle_static_token.delete()
+        self.throttle_reset(commit=False, now=now)
+        self.set_last_used_timestamp(commit=False, now=now)
+        self.save()
+
 
 class StaticToken(models.Model):
     """

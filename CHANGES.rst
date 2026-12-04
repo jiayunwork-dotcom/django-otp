@@ -1,6 +1,18 @@
 Unreleased - Explicit device resynchronization
 ----------------------------------------------
 
+- Add ``verify_token_bundle()`` for atomically verifying tokens from several
+  devices at once. The whole bundle either succeeds together - consuming
+  static tokens, advancing HOTP counters and TOTP water levels, clearing
+  throttling and updating last-used times - or fails together, preserving
+  every correct token and device state (only devices that were permitted to
+  verify but received a wrong token record a single failure). Only confirmed
+  ``StaticDevice``, ``HOTPDevice`` and ``TOTPDevice`` objects belonging to
+  the user participate, and a single timestamp governs the whole group.
+  ``OTPTokenForm`` gains a ``min_devices`` mode that verifies a JSON-encoded
+  ``otp_tokens`` bundle and reports all errors on that field; the
+  single-token form and ``verify_token()`` are unchanged.
+
 - Add ``TOTP.resync()`` and ``resync()`` methods to ``TOTPDevice`` and
   ``HOTPDevice`` for recovering a device whose clock has drifted or whose
   counter was reset, using a run of consecutive tokens reported by the user.

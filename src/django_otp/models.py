@@ -504,7 +504,7 @@ class ThrottlingMixin(models.Model):
     class Meta:
         abstract = True
 
-    def verify_is_allowed(self):
+    def verify_is_allowed(self, now=None):
         """
         If verification is allowed, returns ``(True, None)``.
         Otherwise, returns ``(False, data_dict)``.
@@ -519,13 +519,18 @@ class ThrottlingMixin(models.Model):
         where ``n`` is the number of successive failures. See
         :class:`~django_otp.models.VerifyNotAllowed`.
 
+        :param now: The timestamp to evaluate the throttle delay against.
+            Defaults to the current time. Bundle verifications capture a
+            single timestamp up front and pass it to every device so that
+            the whole group is judged against the same clock reading.
+
         """
         if (
             self.throttling_enabled
             and self.throttling_failure_count > 0
             and self.throttling_failure_timestamp is not None
         ):
-            now = timezone.now()
+            now = timezone.now() if now is None else now
             delay = (now - self.throttling_failure_timestamp).total_seconds()
             # Required delays should be 1, 2, 4, 8 ...
             delay_required = min(
@@ -545,7 +550,7 @@ class ThrottlingMixin(models.Model):
 
         return super().verify_is_allowed()
 
-    def throttle_reset(self, commit=True):
+    def throttle_reset(self, commit=True, now=None):
         """
         Call this method to reset throttling (normally when a verify attempt
         succeeded).
@@ -553,13 +558,16 @@ class ThrottlingMixin(models.Model):
         :param bool commit: Pass False if you intend to save the instance
             yourself.
 
+        :param now: The timestamp the reset is conceptually happening at.
+            Defaults to the current time.
+
         """
         self.throttling_failure_timestamp = None
         self.throttling_failure_count = 0
         if commit:
             self.save()
 
-    def throttle_increment(self, commit=True):
+    def throttle_increment(self, commit=True, now=None):
         """
         Call this method to increase throttling (normally when a verify attempt
         failed).
@@ -567,8 +575,11 @@ class ThrottlingMixin(models.Model):
         :param bool commit: Pass False if you intend to save the instance
             yourself.
 
+        :param now: The timestamp to record as the failure time. Defaults to
+            the current time.
+
         """
-        self.throttling_failure_timestamp = timezone.now()
+        self.throttling_failure_timestamp = timezone.now() if now is None else now
         self.throttling_failure_count += 1
         if commit:
             self.save()
@@ -631,7 +642,7 @@ class TimestampMixin(models.Model):
     class Meta:
         abstract = True
 
-    def set_last_used_timestamp(self, commit=True):
+    def set_last_used_timestamp(self, commit=True, now=None):
         """
         Updates the `last_used_at` field to the current datetime to indicate
         that the device has been used.
@@ -639,7 +650,9 @@ class TimestampMixin(models.Model):
         :param bool commit: Pass False if you intend to save the instance
             yourself.
 
+        :param now: The timestamp to record. Defaults to the current time.
+
         """
-        self.last_used_at = timezone.now()
+        self.last_used_at = timezone.now() if now is None else now
         if commit:
             self.save()

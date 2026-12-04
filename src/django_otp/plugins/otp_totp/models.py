@@ -139,6 +139,56 @@ class TOTPDevice(TimestampMixin, ThrottlingMixin, Device):
 
         return verified
 
+    def verify_bundle_token(self, token, now):
+        """
+        A side-effect-free variant of :meth:`verify_token` used by
+        :func:`~django_otp.verify_token_bundle`.
+
+        This applies the same throttle check and time-step rules as
+        :meth:`verify_token`, including the ``last_t`` replay guard and the
+        :setting:`OTP_TOTP_SYNC` drift behaviour, but evaluates everything at
+        the fixed ``now`` timestamp and stages any changes on this instance
+        without writing. :meth:`commit_bundle_verification` persists them
+        only if every device in the group verifies.
+
+        :returns: ``(verified, allowed)``: whether ``token`` matched and
+            whether verification was permitted at all.
+        :rtype: (bool, bool)
+        """
+        OTP_TOTP_SYNC = getattr(settings, 'OTP_TOTP_SYNC', True)
+
+        verify_allowed, _ = self.verify_is_allowed(now=now)
+        if not verify_allowed:
+            return False, False
+
+        try:
+            token = int(token)
+        except Exception:
+            return False, True
+
+        key = self.bin_key
+
+        totp = TOTP(key, self.step, self.t0, self.digits, self.drift)
+        totp.time = now.timestamp()
+
+        verified = totp.verify(token, self.tolerance, self.last_t + 1)
+        if verified:
+            self.last_t = totp.t()
+            if OTP_TOTP_SYNC:
+                self.drift = totp.drift
+
+        return verified, True
+
+    def commit_bundle_verification(self, now):
+        """
+        Persist the water level (and any drift) staged by a successful
+        :meth:`verify_bundle_token`, clear throttling and record the
+        last-used time.
+        """
+        self.throttle_reset(commit=False, now=now)
+        self.set_last_used_timestamp(commit=False, now=now)
+        self.save()
+
     def get_throttle_factor(self):
         return getattr(settings, 'OTP_TOTP_THROTTLE_FACTOR', 1)
 

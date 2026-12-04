@@ -118,6 +118,59 @@ token to verify, you can use :class:`django_otp.forms.OTPTokenForm`.
 
 .. autoclass:: django_otp.forms.OTPTokenForm
 
+Requiring Multiple Devices
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Some operations need confirmation from more than one device. Verifying the
+tokens one at a time with :func:`~django_otp.verify_token` is unsafe for that:
+if the second token is wrong, the first correct token has already been
+consumed. :func:`~django_otp.verify_token_bundle` verifies a whole group of
+tokens atomically instead. Either every device accepts its token and all of
+the state changes are committed together, or the function returns ``None`` and
+every correct token and device is left untouched (apart from a single
+throttling failure recorded against each device that was allowed to verify but
+received a wrong token)::
+
+    from django_otp import verify_token_bundle
+
+    credentials = [
+        (static_device.persistent_id, '123456'),
+        (totp_device.persistent_id, '489213'),
+    ]
+    verified_devices = verify_token_bundle(user, credentials, min_devices=2)
+
+    if verified_devices is None:
+        # The whole bundle failed; no token was consumed.
+        ...
+
+Only confirmed
+:class:`~django_otp.plugins.otp_static.models.StaticDevice`,
+:class:`~django_otp.plugins.otp_hotp.models.HOTPDevice` and
+:class:`~django_otp.plugins.otp_totp.models.TOTPDevice` objects belonging to
+the user participate. A single timestamp is captured before any verification
+happens and used for the TOTP time steps, throttle decisions and the writes.
+Malformed arguments raise :exc:`ValueError`; see the function documentation for
+the exact rules.
+
+The same flow is available through
+:class:`~django_otp.forms.OTPTokenForm` by passing ``min_devices``. The form
+then expects an ``otp_tokens`` field containing a JSON-encoded list of
+``[persistent_id, token]`` pairs and, on success, puts the verified device ids
+in ``cleaned_data['otp_verified_devices']``. Any malformed input or failed
+verification is reported on the ``otp_tokens`` field::
+
+    import json
+
+    data = {
+        'otp_tokens': json.dumps([
+            [static_device.persistent_id, '123456'],
+            [totp_device.persistent_id, '489213'],
+        ]),
+    }
+    form = OTPTokenForm(user, data=data, min_devices=2)
+    if form.is_valid():
+        form.cleaned_data['otp_verified_devices']
+
 Signals
 ~~~~~~~
 
@@ -167,6 +220,8 @@ process directly.
 .. autofunction:: django_otp.user_has_device
 
 .. autofunction:: django_otp.verify_token
+
+.. autofunction:: django_otp.verify_token_bundle
 
 .. autofunction:: django_otp.match_token
 

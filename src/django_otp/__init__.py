@@ -73,6 +73,36 @@ def verify_token(user, device_id, token):
     return verified
 
 
+def verify_token_bundle(user, credentials, *, min_devices=2):
+    """
+    Attempts to verify a bundle of :term:`token` values against several of
+    the user's devices as a single all-or-nothing operation.
+
+    This is a thin wrapper around
+    :func:`django_otp.bundle.verify_token_bundle`; see that function for the
+    full semantics.
+
+    :param user: The user supplying the tokens.
+    :type user: :class:`~django.contrib.auth.models.User`
+
+    :param credentials: A list of ``(persistent_id, token)`` pairs.
+    :type credentials: list[(str, str)]
+
+    :param int min_devices: The minimum number of credentials required (at
+        least 2).
+
+    :returns: The verified devices' persistent ids in credential order, or
+        ``None`` if the bundle did not verify as a whole.
+    :rtype: list[str] or ``None``
+
+    :raises ValueError: If an argument is malformed.
+
+    """
+    from django_otp.bundle import verify_token_bundle as _verify_token_bundle
+
+    return _verify_token_bundle(user, credentials, min_devices=min_devices)
+
+
 def match_token(user, token):
     """
     Attempts to verify a :term:`token` on every device attached to the given
